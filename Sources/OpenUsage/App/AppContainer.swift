@@ -18,8 +18,8 @@ final class AppContainer {
     /// `APIKeyManaging`. Each matching Customize provider detail shows an API Key section and writes
     /// changes through the capability. Empty when no installed provider needs a user key.
     let apiKeyProviders: [any APIKeyManaging]
-    /// Quota pace notification preferences (three independent triggers). Drives the Settings section
-    /// and is read by `WidgetDataStore.evaluateNotifications`.
+    /// Quota notification preferences (pace triggers plus rate-limit-reset expiry reminders). Drives the
+    /// Settings section and is read by `WidgetDataStore.evaluateNotifications`.
     let notificationSettings: NotificationSettingsStore
     /// Anonymous, opt-out usage telemetry (daily rollups). Exposed so Settings can toggle it and the
     /// app-termination hook can flush any queued events.

@@ -56,12 +56,43 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
         )
     }
 
+    private static func resetExpiryDescriptor() -> WidgetDescriptor {
+        var sample = WidgetData(
+            title: "Rate Limit Resets",
+            icon: provider.icon,
+            kind: .count,
+            used: 0,
+            limit: nil
+        )
+        sample.showsResetExpiries = true
+        return WidgetDescriptor(
+            id: "test.rateLimitResets",
+            providerID: provider.id,
+            metricLabel: "Rate Limit Resets",
+            sample: sample
+        )
+    }
+
     private func snapshot(used: Double, resetsAt: Date? = nil) -> ProviderSnapshot {
         ProviderSnapshot(
             providerID: Self.provider.id,
             displayName: Self.provider.displayName,
             lines: [.progress(label: "Session", used: used, limit: 100, format: .percent,
                               resetsAt: resetsAt ?? self.resetsAt, periodDurationMs: Int(week * 1000))]
+        )
+    }
+
+    private func resetExpirySnapshot(expiries: [Date]) -> ProviderSnapshot {
+        ProviderSnapshot(
+            providerID: Self.provider.id,
+            displayName: Self.provider.displayName,
+            lines: [
+                .values(
+                    label: "Rate Limit Resets",
+                    values: [.init(number: Double(expiries.count), kind: .count, label: "available")],
+                    expiriesAt: expiries
+                )
+            ]
         )
     }
 
@@ -92,12 +123,53 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
         return (store, runtime, descriptor)
     }
 
+    private func makeResetExpiryStore(
+        expiries: [Date],
+        settings: NotificationSettingsStore,
+        recorder: Recorder,
+        defaultsName: String,
+        delivered: @escaping @MainActor () -> Bool = { true }
+    ) -> (WidgetDataStore, MutableRuntime, WidgetDescriptor) {
+        let descriptor = Self.resetExpiryDescriptor()
+        let runtime = MutableRuntime(
+            provider: Self.provider,
+            descriptors: [descriptor],
+            snapshot: resetExpirySnapshot(expiries: expiries)
+        )
+        let defaults = makeUserDefaults(defaultsName)
+        let store = WidgetDataStore(
+            registry: WidgetRegistry(providers: [Self.provider], descriptors: [descriptor]),
+            providers: [runtime],
+            cache: ProviderSnapshotCache(userDefaults: defaults, storageKey: "snapshots", ttl: 600, now: { Date() }),
+            defaults: defaults,
+            orderedDescriptors: { [descriptor] },
+            notificationSettings: { settings },
+            postNotification: { idPrefix, title, subtitle, body in
+                recorder.posts.append((idPrefix, title, subtitle, body))
+                return delivered()
+            }
+        )
+        return (store, runtime, descriptor)
+    }
+
     /// All three triggers on — the state the default-on build used to give for free; tests opt in
     /// explicitly now that the store defaults to off.
     private func allOn(_ settings: NotificationSettingsStore) {
         settings.underTenPercent = true
         settings.healthyToClose = true
         settings.closeToRunningOut = true
+    }
+
+    func testResetExpiryReminderLeadTimePersistsAndEnablesNotifications() {
+        let defaults = makeUserDefaults("reset-expiry-reminder-setting")
+        let settings = NotificationSettingsStore(defaults: defaults)
+        XCTAssertFalse(settings.anyEnabled)
+
+        settings.resetExpiryReminderLeadTime = .twelveHours
+        XCTAssertTrue(settings.anyEnabled)
+
+        let restored = NotificationSettingsStore(defaults: defaults)
+        XCTAssertEqual(restored.resetExpiryReminderLeadTime, .twelveHours)
     }
 
     func testHealthyToCloseFiresOnceThroughTheStore() async {
@@ -258,5 +330,61 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
         await store.refreshAll(force: true)
         await store.evaluateNotifications(now: base)   // attempt 2 (re-tried)
         XCTAssertEqual(recorder.posts.count, 2, "failed delivery should retry on the next tick")
+    }
+
+    func testResetExpiryReminderPostsOnceWhenTheSelectedWindowStarts() async {
+        let settings = NotificationSettingsStore(defaults: makeUserDefaults("reset-expiry-reminder-settings"))
+        settings.resetExpiryReminderLeadTime = .oneHour
+        let recorder = Recorder()
+        let expiry = base.addingTimeInterval(3_600)
+        let (store, runtime, _) = makeResetExpiryStore(
+            expiries: [expiry],
+            settings: settings,
+            recorder: recorder,
+            defaultsName: "reset-expiry-reminder"
+        )
+        await store.refreshAll(force: true)
+
+        await store.evaluateNotifications(now: expiry.addingTimeInterval(-3_601))
+        XCTAssertTrue(recorder.posts.isEmpty, "the reminder must wait until the chosen lead time")
+
+        await store.evaluateNotifications(now: expiry.addingTimeInterval(-3_600))
+        XCTAssertEqual(recorder.posts.count, 1)
+        XCTAssertEqual(recorder.posts.first?.0, "test.resetExpiry")
+        XCTAssertEqual(recorder.posts.first?.1, "Reset Expiring")
+        XCTAssertEqual(recorder.posts.first?.2, "Test Rate Limit Resets")
+        XCTAssertEqual(recorder.posts.first?.3, "A rate limit reset expires in 1 hour or less.")
+
+        // The provider can adjust an expiry by fractions of a second. Its refreshed timestamp must still
+        // identify the same credit instead of turning into a duplicate notification.
+        runtime.snapshot = resetExpirySnapshot(expiries: [expiry.addingTimeInterval(0.5)])
+        await store.refreshAll(force: true)
+        await store.evaluateNotifications(now: expiry.addingTimeInterval(-60))
+        XCTAssertEqual(recorder.posts.count, 1, "one reset credit should receive only one reminder")
+    }
+
+    func testResetExpiryReminderRetriesAfterFailedDelivery() async {
+        let settings = NotificationSettingsStore(defaults: makeUserDefaults("reset-expiry-reminder-retry-settings"))
+        settings.resetExpiryReminderLeadTime = .tenMinutes
+        let recorder = Recorder()
+        let expiry = base.addingTimeInterval(600)
+        let (store, _, _) = makeResetExpiryStore(
+            expiries: [expiry],
+            settings: settings,
+            recorder: recorder,
+            defaultsName: "reset-expiry-reminder-retry",
+            delivered: { false }
+        )
+        await store.refreshAll(force: true)
+
+        let reminderNow = expiry.addingTimeInterval(-600)
+        await store.evaluateNotifications(now: reminderNow)
+        await store.evaluateNotifications(now: reminderNow)
+
+        XCTAssertEqual(
+            recorder.posts.filter { $0.0 == "test.resetExpiry" }.count,
+            2,
+            "a rejected reminder must remain eligible for the next refresh"
+        )
     }
 }

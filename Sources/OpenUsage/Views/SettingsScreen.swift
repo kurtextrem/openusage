@@ -216,13 +216,13 @@ struct SettingsScreen: View {
 
     // MARK: - Notifications
 
-    /// Quota pace notifications: three per-trigger toggles (no master switch — turn all three off to
-    /// silence), each with an (i) tooltip. A warning glyph on the section header and an action row under
-    /// the toggles appear when macOS permission isn't authorized and at least one trigger is on. Defaults
-    /// are all off; the app requests authorization the first time a trigger is turned on.
+    /// Quota notifications: one rate-limit-reset expiry-reminder picker plus the three per-trigger pace
+    /// toggles. A warning glyph on the section header and an action row appear when macOS permission is
+    /// not authorized and at least one notification setting is on. Defaults are all off; the app requests
+    /// authorization the first time the user enables a reminder or pace trigger.
     private var notificationsSection: some View {
         @Bindable var notifications = container.notificationSettings
-        let needsAttention = notificationsAuth != .authorized && anyToggleOn
+        let needsAttention = notificationsAuth != .authorized && anyNotificationEnabled
         return VStack(alignment: .leading, spacing: density.headerToCardSpacing) {
             HStack(spacing: 6) {
                 Text("Notifications")
@@ -239,6 +239,8 @@ struct SettingsScreen: View {
             }
             .padding(.horizontal, 8)
             VStack(spacing: 0) {
+                resetExpiryReminderRow(selection: $notifications.resetExpiryReminderLeadTime)
+                Divider()
                 notifToggleRow(.underTenPercent, isOn: $notifications.underTenPercent)
                 notifToggleRow(.healthyToClose, isOn: $notifications.healthyToClose)
                 notifToggleRow(.closeToRunningOut, isOn: $notifications.closeToRunningOut)
@@ -248,15 +250,30 @@ struct SettingsScreen: View {
             }
             .cardSurface()
         }
-        .onChange(of: anyToggleOn) { _, on in
+        .onChange(of: anyNotificationEnabled) { _, on in
             if on {
-                // The first time a trigger is turned on, ask macOS for permission (memoized — it only
-                // prompts while authorization is still not determined). Then refresh so the
-                // warning/action row reflects the new status.
+                // The first enabled notification setting asks macOS for permission (memoized — it only
+                // prompts while authorization is still not determined). Then refresh so the warning/action
+                // row reflects the new status.
                 AppNotifications.shared.requestAuthorization()
                 Task { await refreshNotificationsAuth() }
             }
         }
+    }
+
+    /// The single expiry-reminder choice stays a picker instead of four toggles, so one rate-limit reset
+    /// credit can never produce overlapping reminders for the same expiration.
+    private func resetExpiryReminderRow(selection: Binding<ResetExpiryReminderLeadTime>) -> some View {
+        HStack(spacing: 10) {
+            Text("Rate Limit Reset Reminder")
+            Spacer(minLength: 8)
+            picker(selection, options: ResetExpiryReminderLeadTime.allCases, label: \.label)
+                // `picker` intentionally hides its visual label in every Settings row; give this new
+                // control its own VoiceOver label so the purpose is still announced independently.
+                .accessibilityLabel("Rate Limit Reset Reminder")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, density.controlRowPadding)
     }
 
     /// One trigger row: the setting label, an (i) info icon with a one-sentence tooltip, and the toggle.
@@ -277,7 +294,7 @@ struct SettingsScreen: View {
 
     /// The conditional action under the toggles: a full-width "Open System Settings" button when macOS
     /// denied permission, or "Allow Notifications" when still undecided. The reason lives in the header
-    /// triangle's tooltip. Shown only when a trigger is on.
+    /// triangle's tooltip. Shown only when a notification setting is on.
     private var notificationsActionRow: some View {
         VStack(spacing: 0) {
             Divider()
@@ -298,16 +315,16 @@ struct SettingsScreen: View {
         }
     }
 
-    /// True when at least one trigger is on — the gate for the permission warning + action row.
-    /// Delegates to the store's `anyEnabled` so the disjunction lives in one place.
-    private var anyToggleOn: Bool {
+    /// True when at least one notification setting is on — the gate for the permission warning + action
+    /// row. Delegates to the store's `anyEnabled` so the disjunction lives in one place.
+    private var anyNotificationEnabled: Bool {
         container.notificationSettings.anyEnabled
     }
 
     /// Read the live macOS authorization status into `notificationsAuth`, but only when at least one
-    /// trigger is on so no warning shows while all alerts are off.
+    /// notification setting is on so no warning shows while all alerts are off.
     private func refreshNotificationsAuth() async {
-        guard anyToggleOn else {
+        guard anyNotificationEnabled else {
             notificationsAuth = .authorized
             return
         }
