@@ -18,6 +18,15 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
         var posts: [(String, String, String, String)] = []
     }
 
+    /// A bounded rate-limit row used to exercise the upcoming-reset path without tying the tests to one
+    /// provider's parser. Its period length is the source of truth for Session / Weekly / Monthly scope.
+    private struct UpcomingResetWindow {
+        let id: String
+        let label: String
+        let resetsAt: Date
+        let periodDurationMs: Int
+    }
+
     /// A mutable enablement flag the store reads through its injected closure (so a test can flip it
     /// without a "mutated after capture" warning on a captured local var).
     private final class EnabledFlag {
@@ -73,6 +82,15 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
         )
     }
 
+    private static func upcomingResetDescriptor(_ window: UpcomingResetWindow) -> WidgetDescriptor {
+        WidgetDescriptor(
+            id: window.id,
+            providerID: provider.id,
+            metricLabel: window.label,
+            sample: WidgetData(title: window.label, icon: provider.icon, kind: .percent, used: 0, limit: 100)
+        )
+    }
+
     private func snapshot(used: Double, resetsAt: Date? = nil) -> ProviderSnapshot {
         ProviderSnapshot(
             providerID: Self.provider.id,
@@ -93,6 +111,23 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
                     expiriesAt: expiries
                 )
             ]
+        )
+    }
+
+    private func upcomingResetSnapshot(windows: [UpcomingResetWindow]) -> ProviderSnapshot {
+        ProviderSnapshot(
+            providerID: Self.provider.id,
+            displayName: Self.provider.displayName,
+            lines: windows.map { window in
+                .progress(
+                    label: window.label,
+                    used: 50,
+                    limit: 100,
+                    format: .percent,
+                    resetsAt: window.resetsAt,
+                    periodDurationMs: window.periodDurationMs
+                )
+            }
         )
     }
 
@@ -152,6 +187,35 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
         return (store, runtime, descriptor)
     }
 
+    private func makeUpcomingResetStore(
+        windows: [UpcomingResetWindow],
+        settings: NotificationSettingsStore,
+        recorder: Recorder,
+        defaultsName: String,
+        delivered: @escaping @MainActor () -> Bool = { true }
+    ) -> (WidgetDataStore, MutableRuntime) {
+        let descriptors = windows.map(Self.upcomingResetDescriptor)
+        let runtime = MutableRuntime(
+            provider: Self.provider,
+            descriptors: descriptors,
+            snapshot: upcomingResetSnapshot(windows: windows)
+        )
+        let defaults = makeUserDefaults(defaultsName)
+        let store = WidgetDataStore(
+            registry: WidgetRegistry(providers: [Self.provider], descriptors: descriptors),
+            providers: [runtime],
+            cache: ProviderSnapshotCache(userDefaults: defaults, storageKey: "snapshots", ttl: 600, now: { Date() }),
+            defaults: defaults,
+            orderedDescriptors: { descriptors },
+            notificationSettings: { settings },
+            postNotification: { idPrefix, title, subtitle, body in
+                recorder.posts.append((idPrefix, title, subtitle, body))
+                return delivered()
+            }
+        )
+        return (store, runtime)
+    }
+
     /// All three triggers on — the state the default-on build used to give for free; tests opt in
     /// explicitly now that the store defaults to off.
     private func allOn(_ settings: NotificationSettingsStore) {
@@ -160,16 +224,69 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
         settings.closeToRunningOut = true
     }
 
-    func testResetExpiryReminderLeadTimePersistsAndEnablesNotifications() {
+    func testResetExpiryReminderLeadTimesPersistAndEnableNotifications() {
         let defaults = makeUserDefaults("reset-expiry-reminder-setting")
         let settings = NotificationSettingsStore(defaults: defaults)
         XCTAssertFalse(settings.anyEnabled)
 
-        settings.resetExpiryReminderLeadTime = .twelveHours
+        settings.resetExpiryReminderLeadTimes = [.twelveHours, .oneHour]
         XCTAssertTrue(settings.anyEnabled)
 
         let restored = NotificationSettingsStore(defaults: defaults)
-        XCTAssertEqual(restored.resetExpiryReminderLeadTime, .twelveHours)
+        XCTAssertEqual(restored.resetExpiryReminderLeadTimes, [.twelveHours, .oneHour])
+    }
+
+    func testLegacySingleLeadTimeRestoresAsOneSelection() {
+        let defaults = makeUserDefaults("legacy-single-reminder-setting")
+        // The old picker persisted one raw enum string. Preserve an existing person's choice when their
+        // app updates to the checkbox menu instead of silently switching their reminder off.
+        defaults.set("oneHour", forKey: "openusage.notifications.resetExpiryReminderLeadTime")
+
+        let restored = NotificationSettingsStore(defaults: defaults)
+        XCTAssertEqual(restored.resetExpiryReminderLeadTimes, [.oneHour])
+    }
+
+    func testChangingReminderSettingsRequestsImmediateEvaluation() {
+        let settings = NotificationSettingsStore(defaults: makeUserDefaults("immediate-reminder-evaluation"))
+        var evaluationRequests = 0
+        settings.onSettingsChanged = { evaluationRequests += 1 }
+
+        settings.upcomingWeeklyResetReminderLeadTimes = [.oneHour]
+        settings.upcomingSessionResetReminderLeadTimes = [.tenMinutes]
+        settings.upcomingSessionResetReminderLeadTimes = [.tenMinutes]
+
+        XCTAssertEqual(
+            evaluationRequests,
+            2,
+            "each real settings change should examine the latest snapshot; assigning the same value is a no-op"
+        )
+    }
+
+    func testUpcomingResetReminderLeadTimesPersistByType() {
+        let defaults = makeUserDefaults("upcoming-reset-reminder-setting")
+        let settings = NotificationSettingsStore(defaults: defaults)
+        XCTAssertFalse(settings.anyEnabled)
+
+        settings.upcomingSessionResetReminderLeadTimes = [.tenMinutes]
+        settings.upcomingWeeklyResetReminderLeadTimes = [.twelveHours, .oneHour]
+        settings.upcomingMonthlyResetReminderLeadTimes = [.twentyFourHours]
+        XCTAssertTrue(settings.anyEnabled)
+
+        let restored = NotificationSettingsStore(defaults: defaults)
+        XCTAssertEqual(restored.upcomingSessionResetReminderLeadTimes, [.tenMinutes])
+        XCTAssertEqual(restored.upcomingWeeklyResetReminderLeadTimes, [.twelveHours, .oneHour])
+        XCTAssertEqual(restored.upcomingMonthlyResetReminderLeadTimes, [.twentyFourHours])
+    }
+
+    func testSessionIgnoresAnUnsupportedLeadTime() {
+        let settings = NotificationSettingsStore(defaults: makeUserDefaults("session-supported-lead-times"))
+        // The UI never offers this value for Session, but the evaluator-facing settings must still reject
+        // an invalid stored or programmatic value instead of requesting permission for an impossible alert.
+        settings.upcomingSessionResetReminderLeadTimes = [.twentyFourHours]
+
+        XCTAssertFalse(settings.hasUpcomingResetReminderEnabled)
+        XCTAssertFalse(settings.anyEnabled)
+        XCTAssertEqual(settings.upcomingResetLeadTimesByScope[.session], [])
     }
 
     func testHealthyToCloseFiresOnceThroughTheStore() async {
@@ -334,7 +451,7 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
 
     func testResetExpiryReminderPostsOnceWhenTheSelectedWindowStarts() async {
         let settings = NotificationSettingsStore(defaults: makeUserDefaults("reset-expiry-reminder-settings"))
-        settings.resetExpiryReminderLeadTime = .oneHour
+        settings.resetExpiryReminderLeadTimes = [.oneHour]
         let recorder = Recorder()
         let expiry = base.addingTimeInterval(3_600)
         let (store, runtime, _) = makeResetExpiryStore(
@@ -350,10 +467,10 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
 
         await store.evaluateNotifications(now: expiry.addingTimeInterval(-3_600))
         XCTAssertEqual(recorder.posts.count, 1)
-        XCTAssertEqual(recorder.posts.first?.0, "test.resetExpiry")
+        XCTAssertEqual(recorder.posts.first?.0, "test.resetExpiry.oneHour")
         XCTAssertEqual(recorder.posts.first?.1, "Reset Expiring")
         XCTAssertEqual(recorder.posts.first?.2, "Test Rate Limit Resets")
-        XCTAssertEqual(recorder.posts.first?.3, "A rate limit reset expires in 1 hour or less.")
+        XCTAssertEqual(recorder.posts.first?.3, "A rate limit reset expires in 1 hour.")
 
         // The provider can adjust an expiry by fractions of a second. Its refreshed timestamp must still
         // identify the same credit instead of turning into a duplicate notification.
@@ -365,7 +482,7 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
 
     func testResetExpiryReminderRetriesAfterFailedDelivery() async {
         let settings = NotificationSettingsStore(defaults: makeUserDefaults("reset-expiry-reminder-retry-settings"))
-        settings.resetExpiryReminderLeadTime = .tenMinutes
+        settings.resetExpiryReminderLeadTimes = [.tenMinutes]
         let recorder = Recorder()
         let expiry = base.addingTimeInterval(600)
         let (store, _, _) = makeResetExpiryStore(
@@ -382,9 +499,88 @@ final class WidgetDataStoreNotificationTests: XCTestCase {
         await store.evaluateNotifications(now: reminderNow)
 
         XCTAssertEqual(
-            recorder.posts.filter { $0.0 == "test.resetExpiry" }.count,
+            recorder.posts.filter { $0.0 == "test.resetExpiry.tenMinutes" }.count,
             2,
             "a rejected reminder must remain eligible for the next refresh"
+        )
+    }
+
+    func testUpcomingResetReminderPostsOnlyForSelectedScopesAndDeduplicates() async {
+        let settings = NotificationSettingsStore(defaults: makeUserDefaults("upcoming-reset-reminder-settings"))
+        settings.upcomingWeeklyResetReminderLeadTimes = [.oneHour]
+        settings.upcomingMonthlyResetReminderLeadTimes = [.oneHour]
+        let recorder = Recorder()
+        let reset = base.addingTimeInterval(3_600)
+        let windows = [
+            UpcomingResetWindow(id: "test.session", label: "Session", resetsAt: reset, periodDurationMs: MetricPeriod.sessionMs),
+            UpcomingResetWindow(id: "test.weekly", label: "Weekly", resetsAt: reset, periodDurationMs: MetricPeriod.weekMs),
+            UpcomingResetWindow(id: "test.monthly", label: "Monthly", resetsAt: reset, periodDurationMs: MetricPeriod.monthMs)
+        ]
+        let (store, runtime) = makeUpcomingResetStore(
+            windows: windows,
+            settings: settings,
+            recorder: recorder,
+            defaultsName: "upcoming-reset-reminder"
+        )
+        await store.refreshAll(force: true)
+
+        await store.evaluateNotifications(now: reset.addingTimeInterval(-3_601))
+        XCTAssertTrue(recorder.posts.isEmpty, "the reminder must wait until the chosen lead time")
+
+        await store.evaluateNotifications(now: reset.addingTimeInterval(-3_600))
+        XCTAssertEqual(recorder.posts.map(\.0).sorted(), [
+            "test.upcomingReset.monthly.oneHour",
+            "test.upcomingReset.weekly.oneHour"
+        ])
+        XCTAssertTrue(recorder.posts.contains {
+            $0.1 == "Rate Limit Reset Soon"
+                && $0.2 == "Test Weekly"
+                && $0.3 == "The weekly rate limit resets in 1 hour."
+        })
+
+        // Providers may correct a reset timestamp by fractions of a second. Each matching metric must
+        // retain its reminder state rather than sending a duplicate on the next refresh.
+        runtime.snapshot = upcomingResetSnapshot(windows: windows.map {
+            UpcomingResetWindow(
+                id: $0.id,
+                label: $0.label,
+                resetsAt: $0.resetsAt.addingTimeInterval(0.5),
+                periodDurationMs: $0.periodDurationMs
+            )
+        })
+        await store.refreshAll(force: true)
+        await store.evaluateNotifications(now: reset.addingTimeInterval(-60))
+        XCTAssertEqual(recorder.posts.count, 2, "each selected reset window should receive one reminder")
+    }
+
+    func testUpcomingResetReminderRetriesAfterFailedDelivery() async {
+        let settings = NotificationSettingsStore(defaults: makeUserDefaults("upcoming-reset-reminder-retry-settings"))
+        settings.upcomingSessionResetReminderLeadTimes = [.tenMinutes]
+        let recorder = Recorder()
+        let reset = base.addingTimeInterval(600)
+        let window = UpcomingResetWindow(
+            id: "test.session",
+            label: "Session",
+            resetsAt: reset,
+            periodDurationMs: MetricPeriod.sessionMs
+        )
+        let (store, _) = makeUpcomingResetStore(
+            windows: [window],
+            settings: settings,
+            recorder: recorder,
+            defaultsName: "upcoming-reset-reminder-retry",
+            delivered: { false }
+        )
+        await store.refreshAll(force: true)
+
+        let reminderNow = reset.addingTimeInterval(-600)
+        await store.evaluateNotifications(now: reminderNow)
+        await store.evaluateNotifications(now: reminderNow)
+
+        XCTAssertEqual(
+            recorder.posts.filter { $0.0 == "test.upcomingReset.session.tenMinutes" }.count,
+            2,
+            "a rejected upcoming-reset reminder must remain eligible for the next refresh"
         )
     }
 }

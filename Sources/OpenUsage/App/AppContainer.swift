@@ -18,8 +18,8 @@ final class AppContainer {
     /// `APIKeyManaging`. Each matching Customize provider detail shows an API Key section and writes
     /// changes through the capability. Empty when no installed provider needs a user key.
     let apiKeyProviders: [any APIKeyManaging]
-    /// Quota notification preferences (pace triggers plus rate-limit-reset expiry reminders). Drives the
-    /// Settings section and is read by `WidgetDataStore.evaluateNotifications`.
+    /// Quota notification preferences (pace triggers, reset-credit expiry, and upcoming reset windows).
+    /// Drives the Settings section and is read by `WidgetDataStore.evaluateNotifications`.
     let notificationSettings: NotificationSettingsStore
     /// Anonymous, opt-out usage telemetry (daily rollups). Exposed so Settings can toggle it and the
     /// app-termination hook can flush any queued events.
@@ -97,6 +97,12 @@ final class AppContainer {
             providerIdentityKeys: accountAssembly.identityKeysByCard,
             resolveDisplayName: { [accounts] in accounts.resolvedDisplayName(cardID: $0) }
         )
+        // A newly enabled reminder should examine the already-visible snapshot immediately. This avoids a
+        // surprising wait for the next five-minute loop when its reset is already inside the chosen range;
+        // the normal loop still catches fresh provider data and later thresholds.
+        notificationSettings.onSettingsChanged = { [weak dataStore] in
+            Task { await dataStore?.evaluateNotifications() }
+        }
         let iCloudSync = ICloudUsageSyncStore(dataStore: dataStore)
         // Re-enabling a provider should fetch it promptly, so clear any leftover failure backoff before
         // the enablement wake refreshes. `weak` breaks the cycle (dataStore already captures enablement).
@@ -277,9 +283,9 @@ final class AppContainer {
             let wakeSignal = RefreshWakeSignal()
             while !Task.isCancelled {
                 await dataStore.refreshAll()
-                // Re-evaluate quota pace milestones every tick — after the refresh so it sees fresh data,
-                // and on every loop (not just on a fetch) so pace worsening from elapsed time alone still
-                // alerts even with the popover closed.
+                // Re-evaluate quota notifications every tick — after the refresh so they see fresh data,
+                // and on every loop (not just on a fetch) so elapsed time alone can trigger a pace or
+                // upcoming-reset reminder even with the popover closed.
                 await dataStore.evaluateNotifications()
                 // Day-rollover beat: emits `app_daily_active` once per local day and flushes any
                 // prior-day provider rollups. Runs on launch and every interval, so always-running

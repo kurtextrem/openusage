@@ -28,8 +28,8 @@ final class WidgetDataStore {
     /// produce a negative or wildly inflated provider timing. Tests inject exact ticks.
     private let monotonicNow: () -> TimeInterval
     private let slowProviderRefreshThreshold: TimeInterval
-    /// Quota-notification preferences (pace triggers plus rate-limit-reset expiry reminders). Injected;
-    /// `nil` disables notifications entirely (tests and previews that don't wire it).
+    /// Quota-notification preferences (pace triggers, reset-credit expiry, and upcoming reset-window
+    /// reminders). `nil` disables notifications entirely (tests and previews that don't wire it).
     private let notificationSettings: (@MainActor () -> NotificationSettingsStore)?
     /// Card id → the account identity currently signed in there, resolved once at launch by
     /// `ProviderAccountAssembly`. Drives the snapshot cache's account stamp: writes record the
@@ -85,7 +85,10 @@ final class WidgetDataStore {
     @ObservationIgnored private let notificationEvaluator = QuotaNotificationEvaluator()
     /// Reset credits are unbounded values with individual expiry dates, so they need separate state from
     /// pace alerts, which dedupe one shared usage-window reset per metric.
-    @ObservationIgnored private let resetExpiryNotificationEvaluator = ResetExpiryNotificationEvaluator()
+    @ObservationIgnored private let resetExpiryNotificationEvaluator: ResetExpiryNotificationEvaluator
+    /// A bounded rate-limit row has one reset timestamp, unlike an unbounded reset-credit row's many
+    /// expiries, so its deduplication state is intentionally isolated from both other notification flows.
+    @ObservationIgnored private let upcomingResetNotificationEvaluator: UpcomingResetNotificationEvaluator
 
     /// Telemetry hook wired by `AppContainer`. Invoked once per *real* provider fetch — `.refreshed` or
     /// `.failed` only, never the cache-hit/skip/backoff outcomes that the 5-minute timer produces in
@@ -138,6 +141,10 @@ final class WidgetDataStore {
         self.providersByID = Dictionary(uniqueKeysWithValues: providers.map { ($0.provider.id, $0) })
         self.cache = cache
         self.defaults = defaults
+        // Reminder deliveries outlive an app process so closing a banner cannot cause the same reset to
+        // re-alert after a relaunch. Use this store's injected defaults to keep test state isolated too.
+        self.resetExpiryNotificationEvaluator = ResetExpiryNotificationEvaluator(defaults: defaults)
+        self.upcomingResetNotificationEvaluator = UpcomingResetNotificationEvaluator(defaults: defaults)
         self.isProviderEnabled = isProviderEnabled
         self.orderedDescriptors = orderedDescriptors ?? { registry.descriptors }
         self.now = now
@@ -209,10 +216,11 @@ final class WidgetDataStore {
         AppLog.info(.refresh, "batch end (\(durationMs)ms, \(refreshed) ok / \(failed) failed / \(cached) cached / \(backedOff) backed off)")
     }
 
-    /// Evaluate visible, enabled metrics for quota pace milestones and available rate-limit-reset credits
-    /// for expiry reminders. Driven from the periodic loop *after* `refreshAll`, so a lead-time boundary
-    /// is caught from time passing even when the provider data is cached. Each evaluator owns the dedup
-    /// state appropriate to its data: one reset window for a meter, individual expiry dates for credits.
+    /// Evaluate visible, enabled metrics for quota pace milestones, reset-credit expiry reminders, and
+    /// upcoming rate-limit reset windows. Driven from the periodic loop *after* `refreshAll`, so a
+    /// lead-time boundary is caught from time passing even when the provider data is cached. Each
+    /// evaluator owns the dedup state appropriate to its data: one reset window for a meter, individual
+    /// expiry dates for credits, and selected lead times within either event.
     /// A no-op when notifications are unconfigured (tests/previews).
     ///
     /// State for metrics not visited this pass (e.g. a provider the user just disabled, or a metric
@@ -250,6 +258,16 @@ final class WidgetDataStore {
                 data: metric.data
             )
         }
+        let upcomingResetMetrics = resolvedMetrics.compactMap { metric -> UpcomingResetNotificationEvaluator.Metric? in
+            // A reset reminder only makes sense for a live bounded rate-limit meter. The evaluator then
+            // maps its raw period duration to the user's independent Session / Weekly / Monthly choices.
+            guard metric.data.hasData, metric.data.isBounded, metric.data.resetsAt != nil else { return nil }
+            return UpcomingResetNotificationEvaluator.Metric(
+                key: metric.key,
+                providerID: metric.providerID,
+                data: metric.data
+            )
+        }
         let providerName: @MainActor (String) -> String = { [providersByID, resolveDisplayName] id in
             resolveDisplayName?(id) ?? providersByID[id]?.provider.displayName ?? id
         }
@@ -262,7 +280,14 @@ final class WidgetDataStore {
         )
         await resetExpiryNotificationEvaluator.evaluate(
             metrics: resetExpiryMetrics,
-            leadTime: settings.resetExpiryReminderLeadTime,
+            leadTimes: settings.resetExpiryReminderLeadTimes,
+            now: now,
+            providerName: providerName,
+            post: postNotification
+        )
+        await upcomingResetNotificationEvaluator.evaluate(
+            metrics: upcomingResetMetrics,
+            leadTimesByScope: settings.upcomingResetLeadTimesByScope,
             now: now,
             providerName: providerName,
             post: postNotification
