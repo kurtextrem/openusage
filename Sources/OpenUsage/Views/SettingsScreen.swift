@@ -216,13 +216,13 @@ struct SettingsScreen: View {
 
     // MARK: - Notifications
 
-    /// Quota pace notifications: three per-trigger toggles (no master switch — turn all three off to
-    /// silence), each with an (i) tooltip. A warning glyph on the section header and an action row under
-    /// the toggles appear when macOS permission isn't authorized and at least one trigger is on. Defaults
-    /// are all off; the app requests authorization the first time a trigger is turned on.
+    /// Quota notifications: separate reminders for reset-credit expiry and upcoming rate-limit windows,
+    /// then the three per-trigger pace toggles. A warning glyph on the section header and an action row
+    /// appear when macOS permission is not authorized and at least one notification setting is on.
+    /// Defaults are all off; the app requests authorization the first time a user enables an alert.
     private var notificationsSection: some View {
         @Bindable var notifications = container.notificationSettings
-        let needsAttention = notificationsAuth != .authorized && anyToggleOn
+        let needsAttention = notificationsAuth != .authorized && anyNotificationEnabled
         return VStack(alignment: .leading, spacing: density.headerToCardSpacing) {
             HStack(spacing: 6) {
                 Text("Notifications")
@@ -242,21 +242,136 @@ struct SettingsScreen: View {
                 notifToggleRow(.underTenPercent, isOn: $notifications.underTenPercent)
                 notifToggleRow(.healthyToClose, isOn: $notifications.healthyToClose)
                 notifToggleRow(.closeToRunningOut, isOn: $notifications.closeToRunningOut)
+                // Limit Reset separates each window type because a short Session can never make use of a
+                // 24-hour heads-up that remains useful for Weekly and Monthly limits.
+                Text("Limit Reset")
+                    .font(.body.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, density.controlRowPadding)
+                Divider()
+                reminderLeadTimesRow(
+                    RateLimitResetScope.session.label,
+                    selection: $notifications.upcomingSessionResetReminderLeadTimes,
+                    leadTimes: RateLimitResetScope.session.availableReminderLeadTimes,
+                    accessibilityTitle: "Limit Reset, Session"
+                )
+                reminderLeadTimesRow(
+                    RateLimitResetScope.weekly.label,
+                    selection: $notifications.upcomingWeeklyResetReminderLeadTimes,
+                    leadTimes: RateLimitResetScope.weekly.availableReminderLeadTimes,
+                    accessibilityTitle: "Limit Reset, Weekly"
+                )
+                reminderLeadTimesRow(
+                    RateLimitResetScope.monthly.label,
+                    selection: $notifications.upcomingMonthlyResetReminderLeadTimes,
+                    leadTimes: RateLimitResetScope.monthly.availableReminderLeadTimes,
+                    accessibilityTitle: "Limit Reset, Monthly"
+                )
+                // Codex reset credits can expire independently of a usage window, so keep their
+                // reminder beside the reset-window controls without tying it to a specific scope.
+                reminderLeadTimesRow(
+                    "Reset Expiry",
+                    selection: $notifications.resetExpiryReminderLeadTimes,
+                    info: "Get a reminder before an available Codex rate-limit reset credit expires."
+                )
                 if needsAttention {
                     notificationsActionRow
                 }
             }
             .cardSurface()
         }
-        .onChange(of: anyToggleOn) { _, on in
+        .onChange(of: anyNotificationEnabled) { _, on in
             if on {
-                // The first time a trigger is turned on, ask macOS for permission (memoized — it only
-                // prompts while authorization is still not determined). Then refresh so the
-                // warning/action row reflects the new status.
+                // The first enabled notification setting asks macOS for permission (memoized — it only
+                // prompts while authorization is still not determined). Then refresh so the warning/action
+                // row reflects the new status.
                 AppNotifications.shared.requestAuthorization()
                 Task { await refreshNotificationsAuth() }
             }
         }
+    }
+
+    /// A checkbox menu lets someone choose a coarse heads-up and a nearer action reminder for the same
+    /// reset. The summary keeps the narrow popover compact while VoiceOver receives every selection.
+    private func reminderLeadTimesRow(
+        _ title: String,
+        selection: Binding<Set<RateLimitReminderLeadTime>>,
+        leadTimes: [RateLimitReminderLeadTime] = RateLimitReminderLeadTime.allCases,
+        accessibilityTitle: String? = nil,
+        info: String? = nil
+    ) -> some View {
+        let visibleSelection = selection.wrappedValue.intersection(Set(leadTimes))
+        return HStack(spacing: 6) {
+            Text(title)
+            if let info {
+                Image(systemName: "info.circle")
+                    .imageScale(.small)
+                    .foregroundStyle(.secondary)
+                    .hoverTooltip(info)
+            }
+            Spacer(minLength: 8)
+            Menu {
+                if !visibleSelection.isEmpty {
+                    Button("Turn Off") { selection.wrappedValue = [] }
+                    Divider()
+                }
+                ForEach(leadTimes, id: \.self) { leadTime in
+                    Toggle(leadTime.label, isOn: reminderLeadTimeBinding(leadTime, selection: selection))
+                }
+            } label: {
+                Text(reminderLeadTimesSummary(visibleSelection, from: leadTimes))
+            }
+            .fixedSize()
+            // The visual title is outside the menu label, so expose it and the full selected set together.
+            .accessibilityLabel(accessibilityTitle ?? title)
+            .accessibilityValue(reminderLeadTimesAccessibilityValue(visibleSelection, from: leadTimes))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, density.controlRowPadding)
+    }
+
+    /// Build a binding for one menu checkbox while preserving the complete set stored by the preference.
+    private func reminderLeadTimeBinding(
+        _ leadTime: RateLimitReminderLeadTime,
+        selection: Binding<Set<RateLimitReminderLeadTime>>
+    ) -> Binding<Bool> {
+        Binding(
+            get: { selection.wrappedValue.contains(leadTime) },
+            set: { isSelected in
+                var leadTimes = selection.wrappedValue
+                if isSelected {
+                    leadTimes.insert(leadTime)
+                } else {
+                    leadTimes.remove(leadTime)
+                }
+                selection.wrappedValue = leadTimes
+            }
+        )
+    }
+
+    /// Keep the visible label terse without hiding the choices a person has already made.
+    private func reminderLeadTimesSummary(
+        _ selection: Set<RateLimitReminderLeadTime>,
+        from leadTimes: [RateLimitReminderLeadTime]
+    ) -> String {
+        let selected = leadTimes.filter { selection.contains($0) }
+        switch selected.count {
+        case 0: return "Off"
+        case 1: return selected[0].label
+        default: return selected.map(\.shortLabel).joined(separator: ", ")
+        }
+    }
+
+    /// VoiceOver should announce the actual choices rather than the compact "N Selected" summary.
+    private func reminderLeadTimesAccessibilityValue(
+        _ selection: Set<RateLimitReminderLeadTime>,
+        from leadTimes: [RateLimitReminderLeadTime]
+    ) -> String {
+        let selected = leadTimes
+            .filter { selection.contains($0) }
+            .map(\.label)
+        return selected.isEmpty ? "Off" : selected.joined(separator: ", ")
     }
 
     /// One trigger row: the setting label, an (i) info icon with a one-sentence tooltip, and the toggle.
@@ -270,6 +385,9 @@ struct SettingsScreen: View {
             Spacer(minLength: 8)
             Toggle("", isOn: isOn)
                 .settingsSwitchStyle()
+                // The visual label is a sibling of this intentionally titleless native toggle. Give
+                // VoiceOver the same name so existing pace settings are announced meaningfully too.
+                .accessibilityLabel(milestone.settingLabel)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, density.controlRowPadding)
@@ -277,7 +395,7 @@ struct SettingsScreen: View {
 
     /// The conditional action under the toggles: a full-width "Open System Settings" button when macOS
     /// denied permission, or "Allow Notifications" when still undecided. The reason lives in the header
-    /// triangle's tooltip. Shown only when a trigger is on.
+    /// triangle's tooltip. Shown only when a notification setting is on.
     private var notificationsActionRow: some View {
         VStack(spacing: 0) {
             Divider()
@@ -298,16 +416,16 @@ struct SettingsScreen: View {
         }
     }
 
-    /// True when at least one trigger is on — the gate for the permission warning + action row.
-    /// Delegates to the store's `anyEnabled` so the disjunction lives in one place.
-    private var anyToggleOn: Bool {
+    /// True when at least one notification setting is on — the gate for the permission warning + action
+    /// row. Delegates to the store's `anyEnabled` so the disjunction lives in one place.
+    private var anyNotificationEnabled: Bool {
         container.notificationSettings.anyEnabled
     }
 
     /// Read the live macOS authorization status into `notificationsAuth`, but only when at least one
-    /// trigger is on so no warning shows while all alerts are off.
+    /// notification setting is on so no warning shows while all alerts are off.
     private func refreshNotificationsAuth() async {
-        guard anyToggleOn else {
+        guard anyNotificationEnabled else {
             notificationsAuth = .authorized
             return
         }
